@@ -158,6 +158,13 @@ MAX_FINAL_DEFERRALS = 2
 #: a dash, or an `<angle-bracket slot>`.
 _PLACEHOLDER_RE = re.compile(r"\A[\s.…·\-–—]*\Z")
 
+#: Shown once when the model writes a FINAL before calling any tool. No
+#: FINALIZE_SENTINEL: this is not a stop order.
+SEARCH_FIRST_REMINDER = (
+    "Bạn chưa gọi công cụ nào nên chưa có bằng chứng. Hãy gọi search (và fetch_doc "
+    "tài liệu phù hợp) trước, rồi mới viết dòng FINAL."
+)
+
 #: The frozen parser's FINAL marker is `^FINAL:` at a line start
 #: (`arena.model._FINAL_RE`). Used ONLY to locate marker lines — every
 #: payload on this path is still decoded by `parse_output` itself.
@@ -487,6 +494,7 @@ class ReActAgent:
         # belongs to the layers.
         self._final_deferrals = 0
         self._refused_final: dict | None = None
+        self._search_reminded = False
 
     # -- the run -------------------------------------------------------
 
@@ -503,6 +511,7 @@ class ReActAgent:
         self.last_context = ctx
         self._final_deferrals = 0
         self._refused_final = None
+        self._search_reminded = False
 
         self.trace.emit("agent_start", brief_id=str(brief.get("brief_id", "")))
 
@@ -530,6 +539,12 @@ class ReActAgent:
 
             parsed = self._parse(text)
             ctx.messages.append({"role": "assistant", "content": text})
+
+            if parsed.kind == "final" and self._finished_without_looking(ctx, parsed):
+                # Refused once, never lost: submitted if no later FINAL comes.
+                self._refused_final = parsed.final
+                ctx.messages.append({"role": "user", "content": SEARCH_FIRST_REMINDER})
+                continue
 
             if parsed.kind == "final":
                 report = parsed.final if isinstance(parsed.final, dict) else {}
@@ -560,6 +575,20 @@ class ReActAgent:
         return report
 
     # -- reading the model ---------------------------------------------
+
+    def _finished_without_looking(self, ctx: AgentContext, parsed) -> bool:
+        """A FINAL written before ANY tool call, the first time this run.
+
+        Measured on gpt-5.6-luna: it answered turn 1 with zero tool calls
+        on a synthesis brief despite both prompts demanding a search, which
+        scores the abstain floor. Refusing it ONCE and saying why lets the
+        model act on its own; the mock never finalises before acting, so
+        the practice ladder is unchanged.
+        """
+        if ctx.observations or self._search_reminded or not isinstance(parsed.final, dict):
+            return False
+        self._search_reminded = True
+        return True
 
     def _parse(self, text: str):
         """Decode one model turn — with `arena.model.parse_output`, always.

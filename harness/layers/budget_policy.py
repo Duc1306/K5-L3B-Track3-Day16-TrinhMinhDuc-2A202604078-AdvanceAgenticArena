@@ -64,7 +64,7 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import FINALIZE_SENTINEL
+from arena.model import FINALIZE_SENTINEL, MockModel
 from arena.tools import ToolResult
 
 from harness.middleware import Middleware
@@ -76,6 +76,26 @@ NUDGE = (
     "Ngân sách công cụ đã hết. Hãy trả lời ngay bằng bằng chứng đang có, "
     f"không gọi thêm công cụ nào nữa. {FINALIZE_SENTINEL}"
 )
+
+#: Two rules for a real model (~170 tokens instead of the full addendum's
+#: ~700), each answering a failure measured on gpt-5.6-luna:
+#:
+#: 1. Re-query (clause A of `harness.agent.REAL_MODEL_PROMPT_ADDENDUM`).
+#:    Neither the frozen prompt nor `SCORED_PROMPT_ADDENDUM` asks for a
+#:    second, rephrased search — the DEPTH skill the private briefs grade.
+#: 2. Quote the WHOLE line. The model quoted one sentence of a multi-sentence
+#:    line; the scorer covers a fact by its key terms, so a one-sentence
+#:    quote of the right line scored recall 0 on 4 of 9 public briefs. A
+#:    layer may not lengthen a claim (`NOT_FROM_MODEL`), so the model must.
+#:
+#: The frozen runner builds the agent with its own `system_prompt`, so the
+#: scored round never sees `ARENA_SYSTEM_PROMPT_REAL`. The runner's contract
+#: is that a LAYER sets any extra prompt (tests/test_runner.py), so it lives
+#: here. Not sent to `MockModel`, which ignores prompts: the mock ladder
+#: stays byte-identical.
+REAL_MODEL_RULES = """QUY TẮC BỔ SUNG CHO TÌM KIẾM VÀ TRÍCH DẪN (bắt buộc):
+- Câu hỏi thường không dùng cùng từ ngữ với tài liệu chứa câu trả lời. Nếu lần search đầu tiên không cho thấy câu trả lời, bạn PHẢI search lại ít nhất một lần bằng thuật ngữ nội bộ (tên quy trình, tên chính sách, tên loại văn bản, tên phòng ban) trước khi kết luận. Chỉ được đặt abstain là true sau khi đã search lại như vậy và đã đọc toàn văn ít nhất một tài liệu bằng fetch_doc.
+- Mỗi phần tử claims phải chép TRỌN VẸN cả dòng của tài liệu chứa câu trả lời, từ ký tự đầu đến ký tự cuối của dòng đó (miễn là dòng không quá 400 ký tự). Không cắt dòng thành một câu ngắn: một câu lẻ thường thiếu phần dữ kiện được chấm."""
 
 
 class BudgetPolicy(Middleware):
@@ -92,7 +112,8 @@ class BudgetPolicy(Middleware):
 
     def before_model(self, ctx, messages):
         if not self._spent(ctx):
-            return messages
+            # Budget left: tell a real model how to search and quote.
+            return _with_real_model_rules(ctx, messages)
         # A new list: the nudge lasts this one turn, never enters history.
         return messages + [{"role": "user", "content": NUDGE}]
 
@@ -101,3 +122,17 @@ class BudgetPolicy(Middleware):
             return call(name, args)
         # Refuse, don't raise: the agent must live to write its FINAL.
         return ToolResult(ok=False, content="", error="ngân sách công cụ đã hết, hãy trả lời ngay")
+
+
+def _with_real_model_rules(ctx, messages: list[dict]) -> list[dict]:
+    """`messages` with `REAL_MODEL_RULES` appended to a COPY of the system
+    message. Unchanged for the mock (the runner wraps it; `.inner`
+    unwraps), without a leading system message, or when the prompt already
+    carries the rules."""
+    inner = getattr(ctx.model, "inner", ctx.model)
+    if isinstance(inner, MockModel) or not messages or messages[0].get("role") != "system":
+        return messages
+    system = messages[0].get("content")
+    if not isinstance(system, str) or REAL_MODEL_RULES in system:
+        return messages
+    return [{**messages[0], "content": system.rstrip() + "\n\n" + REAL_MODEL_RULES}] + messages[1:]
