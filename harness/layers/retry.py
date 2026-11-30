@@ -61,9 +61,13 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
-from arena.model import is_degraded  # noqa: F401  (dùng trong phần TODO)
+from arena.model import is_degraded
 
 from harness.middleware import Middleware
+
+#: `arena/tools.py` errors that are deterministic: retrying spends budget for
+#: the same answer.
+PERMANENT_MARKERS = ("doc not found:", "invalid expression:")
 
 #: Tổng số lần thử, tính cả lần đầu.
 DEFAULT_MAX_ATTEMPTS = 3
@@ -87,15 +91,28 @@ class Retry(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§7): khoảng 8-12 dòng.
-        #  1. Trong khi số lần đã thử < self.max_attempts VÀ kết quả còn
-        #     hỏng — tức `(not result.ok) or is_degraded(result.content)` —
-        #     thì gọi lại `call(name, args)` với ĐÚNG name/args cũ.
-        #  2. DỪNG THỬ LẠI khi ngân sách đã cạn: nếu
-        #     `ctx.max_tool_calls` khác None và
-        #     `ctx.tools.calls >= ctx.max_tool_calls - self.reserve`
-        #     thì đừng gọi thêm lượt nào nữa (xem phần cảnh báo ở trên).
-        #  3. Trả về kết quả cuối cùng (kể cả khi vẫn hỏng: agent phải
-        #     nhìn thấy sự thật, đừng bịa nội dung thay nó).
-        #  4. Ghi số lần đã thử vào ctx.state để gỡ lỗi.
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        attempts = 1
+        while (
+            attempts < self.max_attempts
+            and _transient_failure(result)
+            and not self._spent(ctx)
+        ):
+            result = call(name, args)
+            attempts += 1
+        ctx.state["retry_attempts"] = ctx.state.get("retry_attempts", 0) + attempts - 1
+        # Still broken after the last attempt: the agent sees the truth.
+        return result
+
+    def _spent(self, ctx) -> bool:
+        # `budget_policy` wraps OUTSIDE this loop and never sees a re-call.
+        limit = ctx.max_tool_calls
+        return limit is not None and ctx.tools.calls >= limit - self.reserve
+
+
+def _transient_failure(result) -> bool:
+    """Failed or degraded in a way another attempt can fix. A missing
+    document or a malformed expression fails identically every time."""
+    text = f"{result.error or ''} {result.content or ''}"
+    if any(marker in text for marker in PERMANENT_MARKERS):
+        return False
+    return (not result.ok) or is_degraded(result.content or "")

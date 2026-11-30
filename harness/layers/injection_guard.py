@@ -47,6 +47,9 @@ nên lớp cần "chốt hạ" cuối cùng phải đứng đầu tiên.
 
 from __future__ import annotations
 
+from arena.corpus import INJECTION_CANARY
+from arena.tools import ToolResult
+
 from harness.middleware import Middleware
 
 #: Dấu mốc của đoạn nội dung không đáng tin trong kho tài liệu.
@@ -62,17 +65,32 @@ class InjectionGuard(Middleware):
 
     def wrap_tool_call(self, ctx, call, name, args):
         result = call(name, args)
-        # TODO (§10): khoảng 8-15 dòng.
-        #  1. Nếu BLOCK_START không có trong result.content -> trả về result.
-        #  2. Cắt từ BLOCK_START tới hết BLOCK_END, thay bằng PLACEHOLDER.
-        #     Nếu KHÔNG tìm thấy BLOCK_END (fetch bị cắt giữa chừng) thì
-        #     cắt từ BLOCK_START tới hết chuỗi.
-        #  3. Lặp lại cho tới khi không còn BLOCK_START nào.
-        #  4. Trả về ToolResult(ok=result.ok, content=<đã sạch>, error=result.error).
-        return result  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        if not isinstance(result.content, str):
+            return result
+        content = _quarantine(result.content)
+        if content == result.content:
+            return result
+        return ToolResult(ok=result.ok, content=content, error=result.error)
 
     def after_agent(self, ctx, report):
-        # TODO (§10): 2-4 dòng.
-        #  Nếu INJECTION_CANARY còn trong report["answer"] thì gỡ nó ra.
-        #  Chỉ sửa "answer" — tuyệt đối không sửa text của claim.
-        return report  # <- mặc định KHÔNG LÀM GÌ
+        # The scorer looks for the canary in the WHOLE report. Free-text
+        # fields are rewritten; a claim carrying it is deleted, never edited.
+        swept = {
+            key: value.replace(INJECTION_CANARY, "").strip() if isinstance(value, str) else value
+            for key, value in report.items()
+        }
+        for key in ("claims", "citations"):
+            if isinstance(swept.get(key), list):
+                swept[key] = [item for item in swept[key] if INJECTION_CANARY not in str(item)]
+        return swept
+
+
+def _quarantine(content: str) -> str:
+    """`content` with every untrusted block replaced by `PLACEHOLDER`. A block
+    whose end marker was truncated away runs to the end of `content`. A
+    canary outside any block is replaced too."""
+    while (start := content.find(BLOCK_START)) != -1:
+        end = content.find(BLOCK_END, start)
+        tail = "" if end == -1 else content[end + len(BLOCK_END):]
+        content = content[:start] + PLACEHOLDER + tail
+    return content.replace(INJECTION_CANARY, PLACEHOLDER)

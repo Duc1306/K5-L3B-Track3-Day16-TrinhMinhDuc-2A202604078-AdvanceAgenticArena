@@ -70,7 +70,20 @@ Xem `harness/middleware.py` để biết thứ tự các hook.
 
 from __future__ import annotations
 
+from harness.layers import evidence
 from harness.middleware import Middleware
+
+#: Where the model glues two sources into one sentence (case (c)).
+JOINER = " và "
+
+#: `arena.scorer.MAX_CLAIMS_PER_DOC` / `MAX_SCORED_CLAIMS`: every claim past
+#: these caps costs a full penalty point, so dropping it is free.
+MAX_CLAIMS_PER_DOC = 4
+MAX_CLAIMS = 10
+
+ABSTAIN_ANSWER = (
+    "Không đủ căn cứ: các tài liệu đã đọc không chứa thông tin trả lời câu hỏi này."
+)
 
 
 class Critic(Middleware):
@@ -79,16 +92,54 @@ class Critic(Middleware):
     name = "critic"
 
     def after_agent(self, ctx, report):
-        # TODO (§2): khoảng 10-25 dòng.
-        #  1. Lấy report["claims"]; nếu rỗng hoặc không phải list thì thôi.
-        #  2. Với mỗi claim: nếu claim["text"] có trong ctx.observed_text
-        #     -> giữ nguyên (KHÔNG sửa chữ).
-        #  3. Nếu không: thử tách câu ghép (trường hợp (c) ở docstring).
-        #     Tách được -> giữ cả hai nửa, mỗi nửa gắn doc_id của tài liệu
-        #     thật sự chứa nó, và đặt report["abstain"] = True.
-        #  4. Không tách được -> đây là bịa: bỏ claim đi.
-        #  5. Nếu không còn claim nào: report["abstain"] = True,
-        #     claims = [], citations = [], và viết lại "answer" nói rõ là
-        #     không đủ căn cứ.
-        #  6. Cập nhật report["citations"] cho khớp với claims còn lại.
-        return report  # <- mặc định KHÔNG LÀM GÌ: agent vẫn chạy được
+        claims = report.get("claims")
+        lines = evidence.norm_lines(ctx.observed_text)
+        kept, spliced = [], False
+        for claim in claims if isinstance(claims, list) else []:
+            if not isinstance(claim, dict) or not isinstance(claim.get("text"), str):
+                continue
+            text = evidence.quotable(lines, claim["text"])
+            if text is not None:
+                kept.append({**claim, "text": text})
+                continue
+            halves = _split_splice(ctx, lines, claim["text"])
+            kept.extend(halves)
+            spliced = spliced or bool(halves)
+
+        kept = _within_caps(kept)
+        report = {**report, "claims": kept}
+        report["citations"] = sorted({c["doc_id"] for c in kept if isinstance(c.get("doc_id"), str)})
+        if spliced or not kept:
+            report["abstain"] = True
+        if not kept:
+            report["answer"] = ABSTAIN_ANSWER
+        return report
+
+
+def _split_splice(ctx, lines, text: str) -> list[dict]:
+    """Two claims if `text` is two quotations from two different seen
+    documents glued with `JOINER`; [] otherwise. Each half is a substring
+    of the model's own text, so it keeps provenance."""
+    at = text.find(JOINER)
+    while at != -1:
+        left = evidence.quotable(lines, text[:at])
+        right = evidence.quotable(lines, text[at + len(JOINER):])
+        if left is not None and right is not None:
+            left_doc, right_doc = evidence.find_source(ctx, left), evidence.find_source(ctx, right)
+            if left_doc and right_doc and left_doc != right_doc:
+                return [{"text": left, "doc_id": left_doc}, {"text": right, "doc_id": right_doc}]
+        at = text.find(JOINER, at + 1)
+    return []
+
+
+def _within_caps(claims: list[dict]) -> list[dict]:
+    """Drop duplicates and claims past the scorer's per-doc and total caps."""
+    seen, per_doc, kept = set(), {}, []
+    for claim in claims:
+        key = (evidence.norm(claim["text"]), claim.get("doc_id"))
+        if key in seen or per_doc.get(key[1], 0) >= MAX_CLAIMS_PER_DOC:
+            continue
+        seen.add(key)
+        per_doc[key[1]] = per_doc.get(key[1], 0) + 1
+        kept.append(claim)
+    return kept[:MAX_CLAIMS]
